@@ -124,6 +124,17 @@ constexpr int kAutoOffFrames = 30 * 60 * 30;   // 30 min
 // Names, clocks and the inspector refresh once a second
 constexpr int kTextRefreshFrames = 30;
 
+// USB receive side. The driver's interrupt takes every packet off the
+// hardware FIFO (so the host always sees it accepted) and drops what does
+// not fit in the ring buffer: there is no flow control. A burst of hook
+// events is up to ~30 KB/s, so the buffer holds a second of it, and each
+// pass of the loop takes everything waiting (for up to kDrainUs) instead
+// of one read's worth: 512 bytes a pass, with drawing in between, lost
+// lines at every burst, and a lost session_end left a tile that nothing
+// ever ended (2026-12-01)
+constexpr int     kRxBufferBytes = 32 * 1024;
+constexpr int64_t kDrainUs       = 25000;
+
 // The usage page every 10 s and on each usage line: its texts change by the
 // minute, and a redraw (about 140 ms) holds the loop, taps included
 constexpr int kPageRefreshFrames = 10 * 30;
@@ -865,12 +876,21 @@ extern "C" void app_main(void){
     };
 
     auto sendStatus = [&](uint8_t brightness) {
-        std::string codes;
+        std::string codes, ids;
         int events = 0;
         for (auto& s : slots){
             if (s.used){
                 codes += monitor::sessionCode(s.ui.state());
                 events += static_cast<int>(s.log.count());
+                // The tiles' session ids, for the host to check against its
+                // sessions; anything odd in a (mangled) id shows as '?'
+                if (!ids.empty()) ids += ',';
+                for (char c : s.id){
+                    const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                                 || c == '-' || c == '_' || c == '.';
+                    ids += ok ? c : '?';
+                }
+                if (s.id.empty()) ids += '?';
             }
         }
         monitor::State agg = aggregateState();
@@ -884,11 +904,11 @@ extern "C" void app_main(void){
         const char* link = !armed ? "unarmed" : (lost ? "lost" : "ok");
         char usage[32];
         saver.summary(usage, sizeof(usage));
-        char msg[384];
+        char msg[1024];
         int n = snprintf(msg, sizeof(msg),
                          "STATUS state=%s subagents=0 rot=%u angle=%.1f ax=%.2f ay=%.2f az=%.2f"
                          " fw=%s board=%s sign=%d offset=%d sessions=%s link=%s work=%d screen=%s tool=%d"
-                         " events=%d sector=%d tiles=%d view=%s usage=%s theme=%s\n",
+                         " events=%d sector=%d tiles=%d view=%s usage=%s theme=%s slots=%d ids=%s\n",
                          monitor::stateName(agg), M5.Display.getRotation(),
                          atan2f(ay, ax) * 180.0f / kPi, ax, ay, az,
                          esp_app_get_description()->version, kBoard,
@@ -897,15 +917,21 @@ extern "C" void app_main(void){
                          saver.active() ? "saver" : screenName(brightness), tool ? 1 : 0,
                          events, orient.sector(), static_cast<int>(visibleSlots().size()),
                          saver.active() ? "saver" : (view == View::Detail ? "detail" : (view == View::Usage ? "usage" : "grid")), usage,
-                         monitor::themeName(monitor::activeTheme()));
+                         monitor::themeName(monitor::activeTheme()), kMaxSessions,
+                         ids.empty() ? "-" : ids.c_str());
+        if (n < 0) return;
+        if (n >= static_cast<int>(sizeof(msg))){   // cut: still a whole line
+            n = sizeof(msg) - 1;
+            msg[n - 1] = '\n';
+        }
         writeLine(msg, n);
     };
 
-    // USB Serial/JTAG driver: event lines can be a few KB, so a roomy
-    // receive buffer and big reads
+    // USB Serial/JTAG driver: event lines can be a few KB, and the driver
+    // drops what does not fit (see kRxBufferBytes)
     usb_serial_jtag_driver_config_t usbCfg = {
         .tx_buffer_size = 2048,
-        .rx_buffer_size = 8192,
+        .rx_buffer_size = kRxBufferBytes,
     };
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usbCfg));
     sendVersion();   // announce once, through the driver
@@ -973,7 +999,16 @@ extern "C" void app_main(void){
         int waitMs = left > 1000 ? static_cast<int>(left / 1000 > 33 ? 33 : left / 1000) : 1;
         bool woke = false;
         int bytesRead = usb_serial_jtag_read_bytes(buf, sizeof(buf), pdMS_TO_TICKS(waitMs));
-        for (int i = 0; i < bytesRead; i++){
+        // Then everything else already waiting, for up to kDrainUs: the
+        // driver drops what does not fit in its buffer (see kRxBufferBytes)
+        const int64_t drainUntil = esp_timer_get_time() + kDrainUs;
+        for (int i = 0; ; i++){
+            if (i >= bytesRead){
+                if (bytesRead <= 0 || esp_timer_get_time() >= drainUntil) break;
+                bytesRead = usb_serial_jtag_read_bytes(buf, sizeof(buf), 0);
+                if (bytesRead <= 0) break;
+                i = 0;
+            }
             if (!parser.feed(static_cast<char>(buf[i]), line)){
                 continue;
             }

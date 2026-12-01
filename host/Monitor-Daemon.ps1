@@ -39,11 +39,19 @@
     one tile per live session: it gets a "session <id> label=.. state=..
     subagents=.. tool=.." line whenever a session changes, "session_end"
     when one leaves, and "session_clear" followed by all of them when the
-    port is reopened. The cube keeps getting the aggregate words.
+    port is reopened. The cube keeps getting the aggregate words. Every
+    ReconcileSeconds the daemon asks the Tab5 which tiles it has (the ids=
+    field of its STATUS) and, when two checks in a row disagree with the
+    live sessions (a tile left by a lost session_end, a session with no
+    tile), sends them all again from session_clear on: the board's USB
+    driver drops what arrives faster than it reads.
 
     Every hook event, with all its fields, is also forwarded as one "event"
     line to a device whose VERSION lists "events" in features= (the Tab5's
-    hook inspector); the AtomS3R never receives them. The line also names
+    hook inspector); the AtomS3R never receives them. At most
+    EventBytesPerSecond of them on average go out (bursts up to
+    EventBurstBytes); the rest skip the device but stay in GET /events, so
+    a flood of hooks cannot crowd out the session lines. The line also names
     the session's project: the hooks send the X-Claude-Project header
     (${CLAUDE_PROJECT_DIR}), else the first cwd in the session's
     transcript is taken; its folder name is used unless ProjectsPath
@@ -115,6 +123,9 @@ param(
     [switch]$LogEvents,
     [string]$EventLogPath = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "claude-monitor\hooks.jsonl"),
     [int]$EventValueMax = 160,
+    [int]$EventBytesPerSecond = 8000, # event lines to the device, on average; the rest skip it
+    [int]$EventBurstBytes = 16000,    # and at most this much at once (the Tab5 buffers 32 KB)
+    [int]$ReconcileSeconds = 60,      # how often the Tab5's tiles are checked against the sessions; 0 = never
     [string]$ProjectsPath = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "claude-monitor\projects.json"),
     [switch]$AccountUsage,            # poll the plan usage the way /usage does, with Claude Code's login
     [int]$UsagePollSeconds = 300,
@@ -233,7 +244,8 @@ function Send-SerialCommand([string]$cmd) {
         try {
             if ($script:serial -and $script:serial.BytesToRead -gt 0) { $buf += $script:serial.ReadExisting() }
         } catch {}
-        if ($buf -match "($expect)[^\r\n]*") { return $Matches[0] }
+        # A whole line only: a reply read half-way would lose its last fields
+        if ($buf -match "($expect)[^\r\n]*(?=\r?\n)") { return $Matches[0] }
     }
     return $null
 }
@@ -552,6 +564,48 @@ function Send-SessionLines([bool]$force) {
     }
 }
 
+# The Tab5's tiles checked against the live sessions. A line can still be
+# lost on the way (the board's USB driver drops what does not fit in its
+# buffer), and a lost session_end, or a session line whose id lost a few
+# bytes, leaves a tile that nothing will ever end; with its six tiles taken
+# a new session gets none (seen 2026-12-01: four tiles days old, the live
+# session missing). Its STATUS lists the tiles (ids=, slots=, since 1.6.4;
+# older firmware has no ids= and is not checked). Two checks in a row that
+# disagree (one could catch a session line in flight) send everything again
+# from session_clear on
+$script:reconcileAt    = (Get-Date).AddSeconds([Math]::Max($ReconcileSeconds, 1))
+$script:tileMismatches = 0
+$script:tileResyncs    = 0
+$script:tileCheck      = $null   # the last check, for /status
+
+function Test-DeviceTiles {
+    if (-not $script:serial -or -not $script:deviceInfo) { return }
+    if (([string]$script:deviceInfo.features) -notmatch '(^|,)sessions(,|$)') { return }
+    $reply = Send-SerialCommand 'status'
+    if (-not $reply -or -not ($reply -match '(^|\s)ids=(\S+)')) { return }   # no answer, or no ids= (older firmware)
+    $ids = if ($Matches[2] -eq '-') { @() } else { @($Matches[2] -split ',') }
+    $slots = if ($reply -match '(^|\s)slots=(\d+)') { [int]$Matches[2] } else { 6 }
+    $live = @($script:sessions.Keys)
+    $stale = @($ids | Where-Object { $_ -notin $live })
+    $twice = @($ids | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+    $missing = if ($ids.Count -lt $slots) { @($live | Where-Object { $_ -notin $ids }) } else { @() }
+    $short = { param($list) (@($list) | Where-Object { $_ } | ForEach-Object { $_.Substring(0, [Math]::Min(8, $_.Length)) }) -join ',' }
+    $script:tileCheck = [ordered]@{
+        at = (Get-Date).ToString('s'); tiles = $ids.Count; slots = $slots
+        stale = (& $short $stale); twice = (& $short $twice); missing = (& $short $missing)
+    }
+    if ($stale.Count -eq 0 -and $twice.Count -eq 0 -and $missing.Count -eq 0) {
+        $script:tileMismatches = 0
+        return
+    }
+    $script:tileMismatches++
+    if ($script:tileMismatches -lt 2) { return }
+    Log "device tiles out of step (stale: $(& $short $stale); twice: $(& $short $twice); missing: $(& $short $missing)): sending all sessions again"
+    Send-SessionLines $true
+    $script:tileMismatches = 0
+    $script:tileResyncs++
+}
+
 # Drops sessions that are silent for too long, and processing/compacting
 # sessions whose transcript stopped changing: Claude Code appends to it
 # while it works, so a stale one means the process is gone (or a tool call
@@ -680,6 +734,9 @@ function Sync-Device([bool]$force = $false) {
 
 $script:events     = [System.Collections.Generic.List[object]]::new()   # last 50 formatted events
 $script:eventsSent = 0
+$script:eventsSkipped = 0                 # event lines kept from the device (over EventBytesPerSecond)
+$script:eventBudget   = [double]$EventBurstBytes
+$script:eventBudgetAt = Get-Date
 
 # One value as a single line of at most EventValueMax characters
 function Format-EventValue($v) {
@@ -723,11 +780,22 @@ function Add-Event([string]$tag, [string]$line) {
 }
 
 # Only a board that asked for them gets event lines: they are long, and a
-# board without the feature would drop them anyway
+# board without the feature would drop them anyway. A token bucket keeps
+# them to EventBytesPerSecond on average, EventBurstBytes at once: at 30
+# hooks a second they come to ~30 KB/s, faster than the Tab5 takes them
+# while it draws, and its USB driver drops what does not fit, which can take
+# a session or session_end line with it. A skipped event only misses the
+# device's inspector
 function Send-Event([string]$line) {
     if (-not $script:serial -or -not $script:deviceInfo) { return }
     if (([string]$script:deviceInfo.features) -notmatch '(^|,)events(,|$)') { return }
-    if (Send-Serial $line) { $script:eventsSent++ }
+    $now = Get-Date
+    $script:eventBudget = [Math]::Min([double]$EventBurstBytes,
+        $script:eventBudget + ($now - $script:eventBudgetAt).TotalSeconds * $EventBytesPerSecond)
+    $script:eventBudgetAt = $now
+    $bytes = [System.Text.Encoding]::UTF8.GetByteCount($line) + 1
+    if ($bytes -gt $script:eventBudget) { $script:eventsSkipped++; return }
+    if (Send-Serial $line) { $script:eventsSent++; $script:eventBudget -= $bytes }
 }
 
 function Write-EventLog($e) {
@@ -808,7 +876,10 @@ function Process-Hook($e, [string]$rootHeader, [int]$clientPid) {
     $cmd = Map-Event $e
     if (-not $cmd) {
         Log "hook $tag session=$short project=$project : ignored"
-        Send-Event $eventLine
+        # Only for a session the device has a tile for: the Tab5 makes a tile
+        # for an event whose session it does not know (the event beat its
+        # session line), and nothing would ever end that one
+        if ($known) { Send-Event $eventLine }
         return
     }
     $eventSent = $false
@@ -1978,7 +2049,10 @@ function Handle-Request($ctx) {
             device_info      = $script:deviceInfo
             events_kept      = $script:events.Count
             events_sent      = $script:eventsSent
-            event_log        = $(if ($LogEvents) { $EventLogPath } else { $null })
+            events_skipped   = $script:eventsSkipped
+            tile_check       = $script:tileCheck
+            tile_resyncs     = $script:tileResyncs
+            event_log       = $(if ($LogEvents) { $EventLogPath } else { $null })
             device_state     = $script:deviceState
             device_subagents = $script:deviceSubagents
             device_sessions  = $script:deviceSessions
@@ -2097,6 +2171,10 @@ try {
         }
         foreach ($line in (Read-SerialLines)) {
             if ($line -match 'STATUS|VERSION|ERROR') { Log "device: $($line.Trim())" }
+        }
+        if ($ReconcileSeconds -gt 0 -and $now -ge $script:reconcileAt) {
+            $script:reconcileAt = $now.AddSeconds($ReconcileSeconds)
+            Test-DeviceTiles
         }
         # Plan usage: the account poll (in flight without blocking the loop),
         # and the device's copy kept current (a device that announced its

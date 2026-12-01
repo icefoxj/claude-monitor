@@ -2,6 +2,17 @@
 
 Versions are annotated git tags (`vX.Y.Z`) on `main`; each one has a [GitHub release](https://github.com/icefoxj/claude-monitor/releases) with prebuilt images: the AtomS3R's since 1.0.0, the Tab5's since 1.3.0. Dates are release dates.
 
+## 1.6.4 — 2026-12-01
+
+### Fixed
+
+- Tab5: tiles of sessions that had ended stayed on screen for days (closed VS Code windows among them), and with the six tiles taken a live session got none. The board's USB driver drops whatever arrives while its receive buffer is full, with no flow control, and at the hook bursts of a busy session (up to ~30 hooks and ~30 KB a second) the board, reading 512 bytes between two frames into an 8 KB buffer, lost lines: a lost `session_end` left a tile nothing would end, and a `session` line that lost a few bytes of its id made a second tile with the same name. Now:
+  - the board's receive buffer is 32 KB, and each pass of its loop takes everything waiting (up to 25 ms) instead of one read; tested over the port at 59 KB/s for 20 s with sessions coming and going, no line lost (it does lose lines at 146 KB/s);
+  - the daemon sends the `event` lines at 8 KB/s on average at most (`-EventBytesPerSecond`, bursts up to `-EventBurstBytes`; the rest skip the board but stay in `GET /events`, `events_skipped` in `GET /status`), so a flood of hooks cannot crowd out the session lines;
+  - the Tab5's `STATUS` lists its tiles (`ids=`, and `slots=6`), and once a minute (`-ReconcileSeconds`) the daemon compares them with the live sessions; two checks in a row that disagree send every session again from `session_clear` on (`device tiles out of step` in the log, `tile_check` and `tile_resyncs` in `GET /status`);
+  - a hook the daemon ignores no longer sends its `event` line for a session the board has no tile for: the board made a tile for it that nothing ended.
+- The daemon's replies from the board (`status`, `version`, ...) are read up to the end of the line: a reply caught half-way lost its last fields.
+
 ## 1.6.3 — 2026-11-18
 
 ### Changed
